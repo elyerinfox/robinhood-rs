@@ -203,6 +203,92 @@ impl Client {
         Ok(open)
     }
 
+    // ------------------------------- modify ----------------------------------
+
+    /// Modifies an open stock order by cancelling it and placing a replacement.
+    ///
+    /// Only the supplied overrides change; the symbol, side, time-in-force,
+    /// extended-hours flag, and order shape (limit/stop) are carried over from
+    /// the existing order. Pass `None` to leave a value unchanged.
+    ///
+    /// This is **cancel-and-replace**, not an atomic edit, so there is a brief
+    /// window with no active order. The replacement uses the order's original
+    /// quantity unless `new_quantity` is given (relevant for partially-filled
+    /// orders). Errors (leaving the original untouched) if the order is no
+    /// longer open.
+    pub async fn modify_stock_order(
+        &self,
+        order_id: &str,
+        new_stop_price: Option<f64>,
+        new_limit_price: Option<f64>,
+        new_quantity: Option<f64>,
+    ) -> Result<StockOrder> {
+        require_login!(self);
+        let order = self.get_stock_order_info(order_id).await?;
+        if order.cancel.is_none() {
+            return Err(Error::invalid(
+                "order is not open (already filled or cancelled) and cannot be modified",
+            ));
+        }
+
+        let side = order
+            .side
+            .clone()
+            .ok_or_else(|| Error::not_found("order has no side"))?;
+        let symbol = match order.symbol.clone() {
+            Some(s) if !s.is_empty() => s,
+            _ => {
+                let url = order
+                    .instrument
+                    .clone()
+                    .ok_or_else(|| Error::not_found("order has no instrument url"))?;
+                self.get_symbol_by_url(&url).await?
+            }
+        };
+        let quantity = match new_quantity {
+            Some(q) => q,
+            None => order
+                .quantity
+                .as_deref()
+                .and_then(|q| q.parse::<f64>().ok())
+                .ok_or_else(|| Error::not_found("order has no quantity"))?,
+        };
+        let existing_limit = if order.kind.as_deref() == Some("limit") {
+            order.price.as_deref().and_then(|p| p.parse::<f64>().ok())
+        } else {
+            None
+        };
+        let existing_stop = order
+            .stop_price
+            .as_deref()
+            .and_then(|p| p.parse::<f64>().ok());
+        let limit_price = new_limit_price.or(existing_limit);
+        let stop_price = new_stop_price.or(existing_stop);
+        let time_in_force = order.time_in_force.clone().unwrap_or_else(|| "gtc".to_string());
+        let extended_hours = order.extended_hours.unwrap_or(false);
+
+        // Cancel first; if this fails the original order is left untouched.
+        self.cancel_stock_order(order_id).await?;
+        self.order(
+            &symbol,
+            quantity,
+            &side,
+            limit_price,
+            stop_price,
+            None,
+            &time_in_force,
+            extended_hours,
+            "regular_hours",
+        )
+        .await
+    }
+
+    /// Convenience: changes the stop price of an open stop-loss / stop-limit
+    /// order (cancel-and-replace). See [`Client::modify_stock_order`].
+    pub async fn modify_stop_loss(&self, order_id: &str, new_stop_price: f64) -> Result<StockOrder> {
+        self.modify_stock_order(order_id, Some(new_stop_price), None, None).await
+    }
+
     // --------------------------- stock orders --------------------------------
 
     /// The generic stock order primitive used by all the `order_*` helpers.
@@ -276,8 +362,18 @@ impl Client {
         let mut quantity_str = num(quantity);
         if market_hours == "regular_hours" {
             if side == "buy" {
-                preset = Some("0.05");
-                final_type = "limit".to_string();
+                if trigger == "stop" {
+                    // A buy stop can't carry the preset-collar (it conflicts with
+                    // the stop pricing -> "Invalid limit order"). A stop-limit
+                    // keeps its explicit limit; a stop-loss is a stop-market
+                    // (no price). The preset only applies to immediate buys.
+                    if order_type != "limit" {
+                        include_price = false;
+                    }
+                } else {
+                    preset = Some("0.05");
+                    final_type = "limit".to_string();
+                }
             } else if order_type == "market" && side == "sell" {
                 include_price = false;
             }

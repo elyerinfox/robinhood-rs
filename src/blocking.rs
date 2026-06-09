@@ -234,6 +234,8 @@ blocking_api! {
     cancel_all_stock_orders(account_number: Option<&str>) -> Result<Vec<StockOrder>>;
     cancel_all_option_orders(account_number: Option<&str>) -> Result<Vec<OptionOrder>>;
     cancel_all_crypto_orders() -> Result<Vec<CryptoOrder>>;
+    modify_stock_order(order_id: &str, new_stop_price: Option<f64>, new_limit_price: Option<f64>, new_quantity: Option<f64>) -> Result<StockOrder>;
+    modify_stop_loss(order_id: &str, new_stop_price: f64) -> Result<StockOrder>;
 
     // orders — stock placement
     order(symbol: &str, quantity: f64, side: &str, limit_price: Option<f64>, stop_price: Option<f64>, account_number: Option<&str>, time_in_force: &str, extended_hours: bool, market_hours: &str) -> Result<StockOrder>;
