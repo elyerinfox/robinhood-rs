@@ -1,0 +1,7 @@
+/target
+
+# IDE
+/.idea/
+
+# Local test credentials — never commit
+test_credentials.toml
