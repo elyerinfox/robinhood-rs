@@ -23,6 +23,23 @@ fn pybool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
 }
 
+/// Rejects a fractional quantity for order types that require whole shares.
+///
+/// Robinhood only allows fractional shares to be traded with `market` orders
+/// (good-for-day); limit / stop / stop-limit / trailing-stop orders require a
+/// whole-share quantity, and it otherwise rejects them with
+/// `"Invalid time in force for fractional order"`. Catch it locally with a
+/// clearer message before the round-trip.
+fn require_whole_shares(quantity: f64) -> Result<()> {
+    if quantity.fract() != 0.0 {
+        return Err(Error::invalid(format!(
+            "this order type requires a whole-share quantity ({quantity} is fractional); \
+             fractional shares can only be traded with market orders"
+        )));
+    }
+    Ok(())
+}
+
 impl Client {
     // ------------------------------ queries ----------------------------------
 
@@ -309,6 +326,10 @@ impl Client {
         market_hours: &str,
     ) -> Result<StockOrder> {
         require_login!(self);
+        // A limit/stop order (anything but a plain market order) can't be fractional.
+        if limit_price.is_some() || stop_price.is_some() {
+            require_whole_shares(quantity)?;
+        }
         let symbol = normalize_symbol(symbol);
         let price_type = if side == "buy" { "ask_price" } else { "bid_price" };
 
@@ -632,6 +653,7 @@ impl Client {
         extended_hours: bool,
     ) -> Result<StockOrder> {
         require_login!(self);
+        require_whole_shares(quantity)?;
         let symbol = normalize_symbol(symbol);
         let stock_price = self.latest_price_rounded(&symbol, None, extended_hours).await?;
         let (margin, percentage) = if trail_type == "amount" {
@@ -1173,5 +1195,18 @@ impl Client {
             .next()
             .flatten();
         Ok(round_price(price.and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_whole_shares;
+
+    #[test]
+    fn whole_share_guard() {
+        assert!(require_whole_shares(1.0).is_ok());
+        assert!(require_whole_shares(10.0).is_ok());
+        assert!(require_whole_shares(0.13).is_err());
+        assert!(require_whole_shares(2.5).is_err());
     }
 }
